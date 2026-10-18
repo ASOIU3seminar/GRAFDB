@@ -1,0 +1,36 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{F40C4AFA-BD5A-4BBD-96E6-2094BCC5E4D6}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Metagraph.Core", "src\Metagraph.Core\Metagraph.Core.csproj", "{53CC7F49-F3D0-404F-B83E-65F0DF4ED108}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{6D6EA56D-8E94-41A2-9780-D1DE3B0141D3}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Metagraph.Core.Tests", "tests\Metagraph.Core.Tests\Metagraph.Core.Tests.csproj", "{FE6B4A45-6926-4871-A8A4-62997E0DECB6}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{53CC7F49-F3D0-404F-B83E-65F0DF4ED108}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{53CC7F49-F3D0-404F-B83E-65F0DF4ED108}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{53CC7F49-F3D0-404F-B83E-65F0DF4ED108}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{53CC7F49-F3D0-404F-B83E-65F0DF4ED108}.Release|Any CPU.Build.0 = Release|Any CPU
+		{FE6B4A45-6926-4871-A8A4-62997E0DECB6}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{FE6B4A45-6926-4871-A8A4-62997E0DECB6}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{FE6B4A45-6926-4871-A8A4-62997E0DECB6}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{FE6B4A45-6926-4871-A8A4-62997E0DECB6}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{53CC7F49-F3D0-404F-B83E-65F0DF4ED108} = {F40C4AFA-BD5A-4BBD-96E6-2094BCC5E4D6}
+		{FE6B4A45-6926-4871-A8A4-62997E0DECB6} = {6D6EA56D-8E94-41A2-9780-D1DE3B0141D3}
+	EndGlobalSection
+EndGlobal
