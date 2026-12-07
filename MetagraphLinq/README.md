@@ -161,6 +161,174 @@ var reachable = executor.Reachable("matan"); // WITH RECURSIVE на сторон
 8. IQueryable: отложенный запрос и текст плана
 9. SQL Translator: генерация PostgreSQL без живой базы
 
+## Примеры запросов и их вывод
+
+Все примеры — реальный вывод демо (`MetaGraph.Demo`) на АММ «Учебный план»:
+метавершины «Семестр 1/2/5», внутри — предметы с атрибутами
+(`hours`, `credits`, `control`, нечёткий `variety_subject`),
+между семестрами — рёбра пререквизитов.
+
+### Query syntax по всему графу — `AllPlainVertices()`
+
+```csharp
+var heavy = from v in plan.AllPlainVertices()
+            let c = v.GetAttribute<int>("credits")
+            where c > 2
+            orderby c descending
+            select $"{v.Name} ({v.Parent?.Name}): {c} з.е., {v.GetAttribute<int>("hours")} ч.";
+```
+```
+Математический анализ (Семестр 1): 6 з.е., 192 ч.
+Программирование (Семестр 1): 4 з.е., 144 ч.
+Линейная алгебра (Семестр 2): 4 з.е., 144 ч.
+ООП (Семестр 2): 3 з.е., 108 ч.
+Метаграфы и интеллектуальные системы (Семестр 5): 3 з.е., 108 ч.
+```
+
+### Группировка по метавершинам — `AllMetaVertices()` + `GroupBy`-семантика
+
+```csharp
+from mv in plan.AllMetaVertices()
+let subjects = mv.Inner.Vertices
+select new { Semester = mv.Name,
+             Hours = subjects.Sum(v => v.GetAttribute<int>("hours")),
+             Credits = subjects.Sum(v => v.GetAttribute<int>("credits")) };
+```
+```
+Семестр 1: предметов=3, часов=408, з.е.=12
+Семестр 2: предметов=2, часов=252, з.е.=7
+Семестр 5: предметов=1, часов=108, з.е.=3
+```
+
+### Графовые запросы — `InNeighbors`, `ReachableFrom`, `ShortestPath`
+
+```csharp
+metagraphs.InNeighbors(plan);                    // прямые пререквизиты
+matan.ReachableFrom(plan);                       // транзитивное замыкание (BFS)
+matan.ShortestPath(metagraphs, plan);            // кратчайший путь
+history.ShortestPath(metagraphs, plan);          // пусто, если пути нет
+```
+```
+Прямые пререквизиты метаграфов: Линейная алгебра, ООП
+Всё, что тянет за собой матан (транзитивно): Линейная алгебра -> Метаграфы и интеллектуальные системы
+Кратчайший путь от матана до метаграфов: Математический анализ -> Линейная алгебра -> Метаграфы и интеллектуальные системы
+Кратчайший путь от истории до метаграфов: пути нет
+```
+
+### Нечёткие запросы — `WhereFuzzy`, `SelectGrade`
+
+```csharp
+plan.AllPlainVertices().WhereFuzzy("variety_subject", "programming", alpha: 0.5);
+plan.AllPlainVertices().SelectGrade("variety_subject", "data_science");
+```
+```
+Относятся к programming (alpha >= 0.5): Программирование, ООП
+Степени принадлежности data_science:
+  Математический анализ: 0,0
+  Программирование: 0,3
+  История: 0,0
+  Линейная алгебра: 0,0
+  ООП: 0,0
+  Метаграфы и интеллектуальные системы: 0,9
+```
+
+### Иерархия — `Descendants`, `Ancestors`, `Depth`
+
+```csharp
+sem1.Descendants();     // всё содержимое метавершины, все уровни
+oop.Ancestors();        // цепочка метавершин-родителей до корня
+metagraphs.Depth();     // глубина вложенности элемента
+```
+```
+Потомки семестра 1: Математический анализ, Программирование, История
+Предки предмета ООП: Семестр 2
+Глубина вложенности предмета метаграфы: 1, макс. глубина графа: 1
+```
+
+### Алгоритмы — `ConnectedTo`, `Sources`/`Sinks`, `HasCycle`, `TopologicalSort`, `Subgraph`
+
+```csharp
+matan.ConnectedTo(plan, maxDepth: 2);   // связность без учёта направления
+plan.Sources(); plan.Sinks();           // истоки и стоки
+plan.HasCycle();                        // есть ли направленный цикл
+plan.TopologicalSort();                 // null, если есть цикл
+plan.Subgraph(e => e is Vertex v && v.GetAttribute<int>("credits") >= 3);
+```
+```
+ConnectedTo(матан, глубина 2): Линейная алгебра, Метаграфы и интеллектуальные системы
+Истоки (без входящих): Семестр 1, Математический анализ, Программирование, История, Семестр 2
+Стоки (без исходящих): Семестр 1, История, Семестр 5, Метаграфы и интеллектуальные системы
+Есть цикл: False
+Топологическая сортировка предметов: Математический анализ → Программирование → История → Линейная алгебра → ООП → Метаграфы и интеллектуальные системы
+Подграф «з.е. >= 3»: вершин 5, рёбер 4
+```
+
+### Темпоральность — `AsOf`
+
+```csharp
+history.SetTemporalAttribute("credits", 2, t0);   // было 2 з.е.
+history.VersionAttribute("credits", 3, t1);       // стало 3 з.е.
+oop.Disable(t1);                                  // ООП отключён с t1
+
+var snap0 = plan.AsOf(t0);   // снимок на начало года
+var snap2 = plan.AsOf(t2);   // снимок «сейчас»
+```
+```
+История з.е. на 2026-09-01: 2, на 2027-02-01: 3
+Предметов на 2026-09-01: 6, на 2027-02-01: 5 (ООП отключён)
+Рёбер на 2027-02-01 (с учётом отключённых вершин): 3 из 5
+```
+
+### IQueryable — `MetaGraphContext`, `ExplainPlan`
+
+```csharp
+var context = new MetaGraphContext(plan);
+var query = context.PlainVertices
+    .Where(v => v.GetAttribute<int>("credits") > 2)
+    .OrderByDescending(v => v.GetAttribute<int>("credits"))
+    .Take(3);
+Console.WriteLine(query.ExplainPlan());   // план без выполнения
+var top3 = query.ToList();                // выполнение — при материализации
+```
+```
+План: Limit(3) → OrderBy(v.GetAttribute("credits") desc) → Filter((v.GetAttribute("credits") > 2)) → Scan(PlainVertices)
+Топ-3 по з.е.: Математический анализ (6), Линейная алгебра (4), Программирование (4)
+```
+
+### Трансляция в PostgreSQL — `SqlTranslator`
+
+Тот же запрос через `QueryPlan` переводится в параметризованный SQL:
+
+```sql
+SELECT n.*
+FROM mg_nodes n
+WHERE (n.kind = 'vertex')
+  AND (CAST(n.attributes->>@p0 AS integer) > @p1)
+ORDER BY CAST(n.attributes->>@p2 AS integer) DESC
+LIMIT 3
+-- параметры: @p0 = 'credits', @p1 = 2, @p2 = 'credits'
+```
+
+А `ReachableSql("matan")` (аналог `ReachableFrom`) — в рекурсивный обход
+на стороне БД:
+
+```sql
+WITH RECURSIVE reach AS (
+    SELECT n.id, n.name, 0 AS depth
+    FROM mg_nodes n
+    WHERE n.id = @start
+    UNION
+    SELECT n.id, n.name, r.depth + 1
+    FROM reach r
+    JOIN mg_edges ed ON ed.source_id = r.id
+    JOIN mg_nodes n  ON n.id = ed.target_id
+)
+SELECT DISTINCT n2.* FROM reach r
+JOIN mg_nodes n2 ON n2.id = r.id
+WHERE r.depth > 0
+ORDER BY n2.name
+```
+
 ## Структура решения
 
 ```
