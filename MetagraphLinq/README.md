@@ -10,7 +10,7 @@ LINQ-провайдер (LINQ-to-Objects стиль) над аннотируем
 | Проект | Назначение |
 |---|---|
 | `src/FuzzyLib` | Нечёткие множества Гапанюка: `FSItem<T>`, `FSSingleton<T>`, `FS<T>` (нормализация, альфа-отсечения, support, kernel) |
-| `src/MetaGraph` | Модель метаграфа (`MetaGraph`, `Vertex`, `MetaVertex`, `Edge`, атрибуты-аннотации) + LINQ-API (`MetaGraphLinqExtensions`) + нечёткие атрибуты (`Term`, `FuzzyMetaGraphExtensions`) |
+| `src/MetaGraph` | Модель метаграфа (`MetaGraph`, `Vertex`, `MetaVertex`, `Edge`, атрибуты-аннотации) + LINQ-API (`MetaGraphLinqExtensions`) + нечёткие атрибуты (`Term`, `FuzzyMetaGraphExtensions`) + PostgreSQL-адаптер |
 | `src/MetaGraph.Demo` | Консольная демонстрация на АММ «Учебный план» |
 
 ## Модель
@@ -68,9 +68,41 @@ var top = q.ToList(); // отложенное выполнение до мате
 ```
 
 Сейчас исполнитель in-memory (`InMemoryExecutor`); интерфейс
-`IMetaQueryExecutor` + `QueryPlan` — точка подключения SQL Translator
-(PostgreSQL/Npgsql, схема nodes/linkpoints/temporal_* из статьи).
+`IMetaQueryExecutor` + `QueryPlan` — точка подключения SQL Translator.
 `GraphOpNode` помечает метаграфовые операции, которым нужен транслятор.
+
+## PostgreSQL-адаптер (namespace `MetaGraph.Queryable.Postgres`)
+
+Реализация SQL Translator + Executor из целевой архитектуры
+(схема nodes/linkpoints/temporal_* из статьи Гапанюка). Библиотека не
+зависит от конкретного драйвера: исполнитель работает через стандартный
+ADO.NET `DbConnection` (в приложении передаётся `NpgsqlConnection`).
+
+- **`MetagraphSchema`** — схема БД (`mg_nodes`, `mg_edges`,
+  `mg_attribute_history`, `mg_lifecycle`), атрибуты — JSONB с GIN-индексом;
+  свойство `CreateDdl` — готовый DDL для развёртывания.
+- **`SqlTranslator`** — переводит `QueryPlan` в параметризованный SQL:
+  `Where/OrderBy/Take/Skip/Count` над таблицами узлов и рёбер,
+  доступ к атрибутам `GetAttribute<T>("key")` → `CAST(attributes->>... AS ...)`,
+  `HasAttribute` → оператор `?` JSONB.
+- **Метаграфовые операции на стороне БД (WITH RECURSIVE):**
+  `ReachableSql` (транзитивная достижимость), `DescendantsSql`
+  (иерархия метавершин), `SnapshotSql` (темпоральный снимок AsOf
+  по журналу жизненного цикла).
+- **`PostgresMetaQueryExecutor`** — `IMetaQueryExecutor` поверх
+  `DbConnection`: выполняет SQL и материализует строки в
+  `Vertex`/`MetaVertex`/`Edge` (JSONB → словарь атрибутов);
+  `LastSql` — последний сгенерированный запрос для отладки.
+
+```csharp
+await using var conn = new NpgsqlConnection(connString);
+var context = new MetaGraphContext(graph, new PostgresMetaQueryExecutor(conn));
+var top = context.PlainVertices
+    .Where(v => v.GetAttribute<int>("credits") > 2)
+    .OrderByDescending(v => v.GetAttribute<int>("credits"))
+    .Take(3)
+    .ToList(); // SELECT ... FROM mg_nodes WHERE CAST(attributes->>'credits' AS integer) > @p ...
+```
 
 ## Пример
 

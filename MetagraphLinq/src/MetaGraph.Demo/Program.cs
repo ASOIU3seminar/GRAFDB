@@ -175,3 +175,23 @@ Console.WriteLine("  План: " + query.ExplainPlan());
 var top3 = query.ToList();   // выполнение отложено до материализации
 Console.WriteLine("  Топ-3 по з.е.: " + string.Join(", ", top3.Select(v => $"{v.Name} ({v.GetAttribute<int>("credits")})")));
 Console.WriteLine($"  Count с фильтром: {context.PlainVertices.Count(v => v.HasAttribute("credits"))}");
+
+// ============================================================
+// 9. PostgreSQL-адаптер: генерация SQL (без живой БД)
+// ============================================================
+Console.WriteLine("\n=== 9. SQL Translator (PostgreSQL) ===");
+var translator = new MetaGraph.Queryable.Postgres.SqlTranslator();
+
+var pgQuery = context.PlainVertices
+    .Where(v => v.GetAttribute<int>("credits") > 2)
+    .OrderByDescending(v => v.GetAttribute<int>("credits"))
+    .Take(3);
+var pgPlan = MetaGraph.Queryable.QueryPlan.FromExpression(pgQuery.Expression);
+Console.WriteLine("  SELECT-конвейер:");
+Console.WriteLine("  " + translator.Translate(pgPlan).ToString().Replace("\n", "\n  "));
+
+Console.WriteLine("\n  Достижимость (WITH RECURSIVE):");
+Console.WriteLine("  " + translator.ReachableSql("matan").ToString().Replace("\n", "\n  "));
+
+Console.WriteLine("\n  Снимок AsOf:");
+Console.WriteLine("  " + translator.SnapshotSql(t0).ToString().Replace("\n", "\n  "));
