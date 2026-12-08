@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FuzzyLib/FuzzyLib.csproj" />
+    <Project Path="src/MetaGraph.Demo/MetaGraph.Demo.csproj" />
+    <Project Path="src/MetaGraph/MetaGraph.csproj" />
+  </Folder>
+</Solution>
