@@ -1,262 +1,418 @@
-# LINQ to Metagraph: Спецификация и план разработки
+# MetagraphLinq — LINQ для метаграфа
 
-> **Статус:** этапы 1–5 реализованы в решении [`MetagraphLinq/`](MetagraphLinq/)
-> (см. подробности, примеры запросов и вывод в [`MetagraphLinq/README.md`](MetagraphLinq/README.md)).
-> Ниже — исходная спецификация с отметками о фактической реализации
-> и расхождениях между планом и кодом.
+Реализация LINQ-провайдера над аннотируемой метаграфовой моделью
+по материалам Ю. Гапанюка (диплом «Метаграфы. Нечёткий вывод», статья
+«Особенности реализации метаграфовых агентов на основе нечеткого логического
+вывода», исходник библиотеки нечёткой логики FuzzyLib).
 
-## 1. Введение и концепция
-
-Проект **LINQ to Metagraph** предназначен для моделирования, хранения, индексации и выполнения декларативных аналитических запросов над метаграфами с использованием синтаксиса .NET LINQ.
-
-### Ключевые отличия от классического графа
-* **Классический граф:** ребро связывает одну пару вершин: $e = (u, v)$.
-* **Гиперграф:** ребро связывает неупорядоченное подмножество вершин: $e \subseteq V$.
-* **Метаграф (модель Басу–Бланнинга):** направленное метаребро связывает *множество входных вершин* с *множеством выходных вершин*:
-  $$e = (In(e), Out(e)), \quad In(e) \subseteq V, \; Out(e) \subseteq V$$
-* **Иерархичность (Метаузлы):** элементами графа могут выступать не только атомарные вершины, но и сами ребра или целые вложенные подграфы.
-
-> **Примечание по реализации.** В коде (`MetagraphLinq/`) использована
-> **аннотируемая метаграфовая модель Гапанюка** $MG = (V, MV, E, ME)$
-> (метавершины со вложенным графом, метарёбра с фрагментом,
-> атрибуты-аннотации, темпоральность) — по диплому и статье
-> «Метаграфы. Нечёткий вывод». Модель Басу–Бланнинга (множества
-> входов/выходов у метаребра) в текущей версии не реализована —
-> метаребро связывает пару элементов и аннотируется вложенным графом.
+Платформа: .NET 10, C# (latest), nullable enable.
 
 ---
 
-## 2. Поэтапная декомпозиция архитектуры
+## Что конкретно сделано
 
-Процесс разработки разделен на 5 последовательных этапов, выстроенных от базовых структур данных до уровня трансляции LINQ-выражений.
+### 1. Модель метаграфа MG = (V, MV, E, ME) — `src/MetaGraph/Model.cs`
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ 1. Модель идентификации и ссылок (Identity & Graph Elements)│ ✅
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-┌──────────────────────────────▼──────────────────────────────┐
-│ 2. Хранение и индексы смежности (Graph Engine & Indices)    │ ✅
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-┌──────────────────────────────▼──────────────────────────────┐
-│ 3. Алгоритмы обхода и достижимости (Traversal Engine)       │ ✅
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-┌──────────────────────────────▼──────────────────────────────┐
-│ 4. Абстракция и семантика запросов (Query Model)            │ ✅
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-┌──────────────────────────────▼──────────────────────────────┐
-│ 5. Слой LINQ (Fluent API / IQueryable Provider)             │ ✅
-└─────────────────────────────────────────────────────────────┘
-```
+Полная аннотируемая метаграфовая модель:
 
----
+- **`MetaGraph`** — граф (вершины + направленные рёбра), `IEnumerable<MetaGraphElement>`;
+  корневой граф или содержимое метавершины (свойство `Owner`).
+- **`Vertex`** — обычная вершина.
+- **`MetaVertex : Vertex`** — метавершина, хранит вложенный граф `Inner`
+  (иерархия произвольной глубины).
+- **`Edge`** — направленное ребро `Source → Target`.
+- **`MetaEdge : Edge`** — метаребро: дополнительно хранит вложенный
+  фрагмент графа `Fragment`, аннотирующий связь.
+- **`MetaGraphElement`** — общий базовый класс: `Id`, `Name`,
+  **атрибуты-аннотации** (`Dictionary<string, object?>` с типизированным
+  доступом `GetAttribute<T>` / `SetAttribute` / `HasAttribute`),
+  ссылка `Parent` на метавершину-владельца,
+  **журнал жизненного цикла** `Lifecycle` для темпоральных запросов
+  (`Disable(time)` / `Restore(time)` / `IsAliveAt(time)`).
 
-## Этап 1. Моделирование ссылок и сущностей (Identity & References)
+### 2. LINQ-API — `src/MetaGraph/MetaGraphLinqExtensions.cs`, `GraphAlgorithms.cs`
 
-### Задача
-Определить, как элементы ссылаются друг на друга, избегая жесткой связности ссылочными типами C# (во избежание утечек памяти и циклических зависимостей при сериализации).
+Все операторы — `IEnumerable` (LINQ-to-Objects), свободно комбинируются
+с обычным LINQ и синтаксисом запросов `from ... where ... select ...`.
 
-### Архитектурные решения (план)
-1. **Идентификация по ID:** Все ссылки оформляются через неизменяемые структуры `ElementId` (`Guid` или `string`), а не через прямые ссылки на объекты памяти.
-2. **Унификация типов (`IGraphElement`):** Чтобы метаребро могло ссылаться как на вершины, так и на другие метаребра (мета-уровень), вводится базовый интерфейс.
+| Группа | Операторы |
+|---|---|
+| Плоские выборки по иерархии | `AllVertices()`, `AllPlainVertices()`, `AllMetaVertices()`, `AllEdges()`, `AllMetaEdges()`, `AllElements()` |
+| Иерархия | `Children()`, `Descendants()`, `Ancestors()`, `TopLevel()`, `Depth()`, `MaxDepth()` |
+| Рёбра | `OutEdges/InEdges(g)`, `OutNeighbors/InNeighbors(g)`, `OutDegree/InDegree(g)`, `ConnectingEdges(a, b, g)` |
+| Обходы и пути | `ReachableFrom(g)` (BFS), `ShortestPath(to, g)` (BFS), `ConnectedTo(g, maxDepth)` (без учёта направления) |
+| Алгоритмы | `HasCycle()` (DFS с цветами), `TopologicalSort()` (Кан), `Sources()`, `Sinks()`, `Subgraph(predicate)` |
+| Атрибуты | `WhereAttr(key, pred)`, `SelectAttr(key)`, `HasAttr(key)` |
+
+### 3. Нечёткие атрибуты — `src/FuzzyLib` + `src/MetaGraph/FuzzyTerm.cs`
+
+- **`FuzzyLib`** (исходник Гапанюка, без изменений): `FSItem<T>`,
+  `FSSingleton<T>`, `FS<T>` — нормализация, альфа-отсечения (строгие и
+  нестрогие), support, kernel, crossover points.
+- **`Term`** — терм лингвистической переменной как элемент нечёткого
+  множества (реализация `FSItem<Term>`).
+- **`FuzzyMetaGraphExtensions`**: `SetFuzzy` / `GetFuzzy` (нечёткое
+  множество как значение атрибута метаграфа), `WhereFuzzy(key, term, alpha)`
+  (фильтр по альфа-отсечению), `SelectGrade(key, term)` (проекция на пару
+  «элемент — степень принадлежности»).
 
 ```csharp
-public readonly record struct ElementId(string Value);
-
-public interface IGraphElement
-{
-    ElementId Id { get; }
-    IReadOnlyDictionary<string, object> Attributes { get; }
-}
-
-public sealed class Vertex : IGraphElement
-{
-    public ElementId Id { get; init; }
-    public IReadOnlyDictionary<string, object> Attributes { get; init; } = new Dictionary<string, object>();
-}
-
-public sealed class MetaEdge : IGraphElement
-{
-    public ElementId Id { get; init; }
-    // Входное и выходное множество ссылаются на любые элементы графа
-    public IReadOnlySet<ElementId> Inputs { get; init; } = new HashSet<ElementId>();
-    public IReadOnlySet<ElementId> Outputs { get; init; } = new HashSet<ElementId>();
-    public IReadOnlyDictionary<string, object> Attributes { get; init; } = new Dictionary<string, object>();
-}
+var programmers = plan.AllPlainVertices()
+    .WhereFuzzy("variety_subject", "programming", alpha: 0.5);
 ```
 
-> **Как реализовано (`MetagraphLinq/src/MetaGraph/Model.cs`).**
-> Вместо интерфейса `IGraphElement` — общий абстрактный базовый класс
-> `MetaGraphElement` (`Id`, `Name`, `Attributes`, `Parent`, журнал
-> жизненного цикла `Lifecycle`). Наследники: `Vertex`, `MetaVertex`
-> (со вложенным графом `Inner`), `Edge`, `MetaEdge` (с фрагментом
-> `Fragment`). Ссылки — прямые объектные (`Edge.Source/Target`),
-> идентификация по строковому `Id`. Циклических ссылок вершина↔ребро
-> нет (ребро ссылается на вершины, не наоборот), связь «вверх»
-> идёт через `Parent`. Валидация целостности не добавлялась — рёбра
-> создаются из существующих объектов вершин.
+### 4. Темпоральность — `src/MetaGraph/Temporal.cs`
 
----
+Событийная модель из статьи: добавление → отключение → восстановление.
 
-## Этап 2. Построение графа и индексация (Graph Storage & Indices)
-
-### Задача
-Обеспечить мгновенный доступ к смежным связям без полного сканирования ($O(1)$ вместо $O(N)$).
-
-### Необходимые структуры (план)
-* `Dictionary<ElementId, Vertex>` — реестр вершин.
-* `Dictionary<ElementId, MetaEdge>` — реестр метаребер.
-* **Индекс прямого входа (`Inverted Input Index`):** отображение `ElementId -> HashSet<MetaEdgeId>`. Отвечает на вопрос: *«В какие ребра входит данный узел?»*
-* **Индекс прямого выхода (`Inverted Output Index`):** отображение `ElementId -> HashSet<MetaEdgeId>`. Отвечает на вопрос: *«Из каких ребер порождается данный узел?»*
+- **`TemporalValue`** — версионированное значение атрибута
+  (`SetTemporalAttribute`, `VersionAttribute`, `ValueAt(time)`).
+- **`MetaGraphSnapshot`** — согласованный снимок графа на момент времени:
+  живые вершины/рёбра (ребро живо, если живы оно само и оба его конца),
+  значения атрибутов на момент, состав метавершин.
+- **`graph.AsOf(moment)`** — точка входа.
 
 ```csharp
-public class MetaGraphStore
-{
-    private readonly Dictionary<ElementId, IGraphElement> _elements = new();
-    private readonly Dictionary<ElementId, HashSet<ElementId>> _inIndex = new();
-    private readonly Dictionary<ElementId, HashSet<ElementId>> _outIndex = new();
-
-    public void AddEdge(MetaEdge edge)
-    {
-        _elements[edge.Id] = edge;
-
-        foreach (var inId in edge.Inputs)
-        {
-            if (!_inIndex.TryGetValue(inId, out var set))
-                _inIndex[inId] = set = new HashSet<ElementId>();
-            set.Add(edge.Id);
-        }
-
-        foreach (var outId in edge.Outputs)
-        {
-            if (!_outIndex.TryGetValue(outId, out var set))
-                _outIndex[outId] = set = new HashSet<ElementId>();
-            set.Add(edge.Id);
-        }
-    }
-}
+var snap = plan.AsOf(new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero));
+int credits = snap.AttributeValue<int>(history, "credits");
 ```
 
-> **Как реализовано.** Хранилище — `MetaGraph` (списки вершин и рёбер,
-> рекурсивно во вложенных метавершинах). Индексы смежности в in-memory
-> версии не строились: запросы идут LINQ-сканированием по `AllEdges()`.
-> Для персистентного слоя индексацию берёт на себя PostgreSQL
-> (см. этап 5: `idx_mg_edges_src/dst`, GIN-индекс по атрибутам).
-> Отдельные индексы in-memory — кандидат на оптимизацию при больших
-> графах.
+### 5. IQueryable-провайдер — `src/MetaGraph/Queryable/`
 
----
+Конвейер из целевой архитектуры:
+**LINQ → IQueryProvider → Expression Analyzer (QueryPlan) → Executor**.
 
-## Этап 3. Алгоритмы обхода графа (Traversal & Evaluation)
+- **`QueryPlan`** — разбор дерева выражения в промежуточный план:
+  узлы `Scan / Filter / Project / OrderBy / Limit / Skip`,
+  терминальные операции (`Count`, `First`, ...);
+  `GraphOpNode` — пометка метаграфовых операций, которым нужен транслятор.
+  Текстовый вид: `Limit(3) → OrderBy(... desc) → Filter(...) → Scan(PlainVertices)`.
+- **`MetaQueryProvider`** — реализация `IQueryProvider`: строит план,
+  отдаёт исполнителю, обрабатывает терминальные операции.
+- **`MetaGraphContext`** — точка входа (аналог DbContext):
+  `Vertices`, `PlainVertices`, `MetaVertices`, `Edges`, `MetaEdges`,
+  `Elements` как отложенные `IQueryable`; материализация —
+  `ToList()/First()/Count()`.
+- **`InMemoryExecutor`** — исполнитель по умолчанию (компиляция лямбд).
+- **`query.ExplainPlan()`** — план без выполнения.
 
-### Задача
-Реализовать обход графа с учетом специфики метаребер: переход возможен только тогда, когда доступен **полный набор входов** ($In(e)$).
+### 6. PostgreSQL-адаптер — `src/MetaGraph/Queryable/Postgres/`
 
-### Ключевые алгоритмы (план)
-1. **Firing (Активация):**
-   * Ребро активируется, если $In(e) \subseteq S_{активные\_узлы}$.
-2. **Прямое транзитивное замыкание (Forward Closure / Reachability):**
-   * Итеративное раскрытие графа от начального множества фактов до стабилизации (пока появляются новые узлы).
-3. **Обратная трассировка зависимостей (Backward Lineage):**
-   * Нахождение минимального подграфа входов, необходимого для получения заданного целевого узла $Target$.
+Реализация SQL Translator + Executor из целевой архитектуры
+(схема nodes/linkpoints/temporal_* из статьи). Библиотека **не зависит от
+конкретного драйвера**: исполнитель работает через стандартный ADO.NET
+`DbConnection` (в приложении передаётся `NpgsqlConnection`).
 
-> **Как реализовано (`GraphAlgorithms.cs`, `MetaGraphLinqExtensions.cs`).**
-> Транзитивное замыкание — `ReachableFrom` (BFS по направленным рёбрам),
-> плюс `ShortestPath`, `ConnectedTo` (без учёта направления, с глубиной),
-> `HasCycle`, `TopologicalSort`, `Sources`/`Sinks`, `Subgraph`,
-> навигация по иерархии (`Descendants`/`Ancestors`/`Depth`).
-> Семантика firing (ребро активируется только при полном наборе входов)
-> не применима к модели Гапанюка и не реализована — она относится
-> к модели Басу–Бланнинга. Те же обходы есть и на стороне БД —
-> `WITH RECURSIVE` в PostgreSQL-адаптере (`ReachableSql`, `DescendantsSql`).
+- **`MetagraphSchema`** — схема БД: `mg_nodes`, `mg_edges`,
+  `mg_attribute_history`, `mg_lifecycle`; атрибуты — JSONB с GIN-индексом.
+  Имена таблиц/колонок переопределяемы. Свойство `CreateDdl` — готовый DDL.
+- **`SqlTranslator`** — переводит `QueryPlan` в параметризованный SQL:
+  - `Where` с `GetAttribute<T>("key")` → `CAST(attributes->>@p AS integer) > @p1`;
+  - `HasAttribute("key")` → JSONB-оператор `?`;
+  - `OrderBy` / `Take` / `Skip` → `ORDER BY` / `LIMIT` / `OFFSET`;
+  - `Count` → `SELECT COUNT(*)`;
+  - AND/OR, сравнения, константы и захваченные переменные → параметры.
+- **Метаграфовые операции на стороне БД (WITH RECURSIVE):**
+  `ReachableSql` (транзитивная достижимость), `DescendantsSql`
+  (иерархия метавершин), `SnapshotSql` (темпоральный снимок AsOf
+  по журналу жизненного цикла).
+- **`PostgresMetaQueryExecutor`** — `IMetaQueryExecutor`: выполняет SQL,
+  материализует строки в `Vertex` / `MetaVertex` / `Edge`
+  (JSONB → словарь атрибутов), `LastSql` для отладки.
 
----
+Пример трансляции (вывод демо):
 
-## Этап 4. Семантика и контракт запроса (Query Abstraction)
+```sql
+SELECT n.*
+FROM mg_nodes n
+WHERE (n.kind = 'vertex')
+  AND (CAST(n.attributes->>@p0 AS integer) > @p1)
+ORDER BY CAST(n.attributes->>@p2 AS integer) DESC
+LIMIT 3
+-- параметры: @p0 = 'credits', @p1 = 2, @p2 = 'credits'
+```
 
-### Задача
-Определить, что именно является сущностью запроса.
-
-В отличие от реляционных таблиц (где результат — всегда плоский набор строк), запрос к метаграфу возвращает:
-* Список активируемых метаребер (`IEnumerable<MetaEdge>`).
-* Достижимое подмножество вершин (`HashSet<Vertex>`).
-* Подграф исполнения (Execution Subgraph: набор пар ребер и вершин, составляющих путь вывода).
-
-> **Как реализовано.** Результат запроса — ленивые `IEnumerable<T>`
-> над элементами графа (`Vertex`, `MetaVertex`, `Edge`, `MetaEdge`),
-> а для провайдера — отложенные `IQueryable<T>` с промежуточным
-> планом запроса (`QueryPlan`: `Scan/Filter/Project/OrderBy/Limit/Skip`
-> + `GraphOpNode` для метаграфовых операций). Подграф исполнения —
-> оператор `Subgraph(predicate)` (вершины по условию + рёбра с обоими
-> концами в выборке). Темпоральный срез — `MetaGraphSnapshot` (`AsOf`).
-
----
-
-## Этап 5. Реализация LINQ-слоя (LINQ Integration)
-
-Интеграция разбивается на два возможных уровня реализации:
-
-### Вариант 5.1: LINQ to Objects (In-Memory Fluent API)
-Разработка методов расширения над `IEnumerable<MetaEdge>` и `MetaGraphStore`:
+Использование:
 
 ```csharp
-// Использование декларативного синтаксиса
-var resultNodes = graph.Edges
-    .WhereReady(knownFacts)                           // In(e) subset of knownFacts
-    .Where(e => (string)e.Attributes["Type"] == "ETL") // Фильтрация по свойствам
-    .ProduceOutputs()                                 // Проекция в выходные вершины
-    .Distinct();
+await using var conn = new NpgsqlConnection(connString);
+var executor = new PostgresMetaQueryExecutor(conn);
+var context = new MetaGraphContext(graph, executor);
+var top = context.PlainVertices
+    .Where(v => v.GetAttribute<int>("credits") > 2)
+    .OrderByDescending(v => v.GetAttribute<int>("credits"))
+    .Take(3)
+    .ToList();
+var reachable = executor.Reachable("matan"); // WITH RECURSIVE на стороне БД
 ```
 
-> **Как реализовано (`MetaGraphLinqExtensions.cs`, `FuzzyTerm.cs`).**
-> Fluent API над `MetaGraph` и `IEnumerable<MetaGraphElement>`:
-> плоские выборки, навигация, обходы, фильтры по атрибутам
-> (`WhereAttr/SelectAttr/HasAttr`) и нечёткие фильтры
-> (`WhereFuzzy/SelectGrade` на базе FuzzyLib). Пример из плана в
-> реальной модели выглядит так:
->
-> ```csharp
-> var heavy = from v in plan.AllPlainVertices()
->             where v.GetAttribute<int>("credits") > 2
->             orderby v.GetAttribute<int>("credits") descending
->             select v;
-> ```
+### 7. Демонстрация — `src/MetaGraph.Demo/Program.cs`
 
-### Вариант 5.2: Провайдер `IQueryable` (Remote / Graph DB)
-Для выполнения запросов над внешними графовыми БД:
-1. Создание классов `MetaGraphQuery<T> : IQueryable<T>` и `MetaGraphQueryProvider : IQueryProvider`.
-2. Реализация собственного `ExpressionVisitor` для анализа синтаксического дерева выражения.
-3. Трансляция операций C# (`Where`, `Select`, вызовы `IsSubsetOf`) в целевой диалект (например, Cypher, Gremlin или внутренний байткод движка графа).
+Консольное демо на АММ «Учебный план» (метавершины семестров, вершины
+предметов с атрибутами, рёбра пререквизитов) — 9 разделов:
 
-> **Как реализовано (`src/MetaGraph/Queryable/`).**
-> `MetaQueryable<T> : IQueryable<T>`, `MetaQueryProvider : IQueryProvider`,
-> точка входа `MetaGraphContext` (аналог DbContext). Анализ дерева
-> выражений — не `ExpressionVisitor`, а ручной разбор цепочки
-> `MethodCallExpression` в `QueryPlan` (`ExplainPlan()` показывает план).
-> Целевой диалект — **PostgreSQL** (не Cypher/Gremlin): `SqlTranslator`
-> переводит план в параметризованный SQL (атрибуты — JSONB,
-> `GetAttribute<T>("key")` → `CAST(attributes->>@p AS ...)`),
-> метаграфовые операции — `WITH RECURSIVE`; исполнитель
-> `PostgresMetaQueryExecutor` работает через ADO.NET `DbConnection`
-> (без жёсткой зависимости от драйвера). Схема БД и DDL — `MetagraphSchema`.
+1. LINQ-запрос с query syntax (предметы с з.е. > 2)
+2. Группировка GroupBy по метавершинам (нагрузка по семестрам)
+3. Графовые запросы: пререквизиты, достижимость, кратчайший путь
+4. Нечёткие запросы (FuzzyLib + LINQ)
+5. Навигация по иерархии метаграфа
+6. Метарёбра и графовые алгоритмы (топосорт, циклы, подграфы)
+7. Темпоральные запросы AsOf
+8. IQueryable: отложенный запрос и текст плана
+9. SQL Translator: генерация PostgreSQL без живой базы
 
----
+### 8. Оконная визуализация — `src/MetaGraph.Demo.Win/Program.cs`
 
-## Чеклист реализации (Roadmap)
+Графическое приложение (WinForms, .NET 10): тот же метаграф «Учебный план»
+рисуется в окне, а результаты запросов подсвечиваются прямо на схеме.
 
-- [x] **Спринт 1 (Модель):** типы элементов созданы — `MetaGraphElement`/`Vertex`/`MetaVertex`/`Edge`/`MetaEdge` с атрибутами и жизненным циклом (`Model.cs`). *Отличие от плана: базовый класс вместо интерфейса, строковый `Id`, прямые объектные ссылки; отдельной валидации целостности нет.*
-- [x] **Спринт 2 (Индексация):** хранилище `MetaGraph` реализовано. *Отличие от плана: in-memory без индексов смежности (LINQ-сканирование); индексы — на стороне PostgreSQL. Тесты производительности не писались.*
-- [x] **Спринт 3 (Обход):** замыкания и обходы реализованы — `ReachableFrom`, `ShortestPath`, `ConnectedTo`, топосорт, циклы, подграфы; аналоги на SQL через `WITH RECURSIVE`. *Отличие: firing-семантика (полный набор входов) не реализована — модель Гапанюка вместо Басу–Бланнинга; `BackwardLineage` отсутствует.*
-- [x] **Спринт 4 (Fluent LINQ):** библиотека методов расширения LINQ над графом в памяти готова (+ нечёткие операторы на FuzzyLib, темпоральные снимки `AsOf`).
-- [x] **Спринт 5 (Продвинутый уровень):** `IQueryable`-провайдер с планом запроса и транслятором в **PostgreSQL** реализован (`Queryable/`, `Queryable/Postgres/`). *Не проверено на живой БД — следующий шаг.*
+- слева — 10 сценариев (те же разделы, что в консольном демо, плюс обзор);
+- справа — интерактивная отрисовка метаграфа: контейнеры-метавершины,
+  вершины-предметы с атрибутами, рёбра-пререквизиты со стрелками,
+  метаребро пунктиром; раскладка масштабируется под размер окна;
+- золотая подсветка — вершины и рёбра, попавшие в результат запроса;
+  бейджи — степени принадлежности (нечёткий запрос) и порядок топосорта;
+  серое — элементы, отключённые на момент AsOf (темпоральный снимок);
+- снизу — текстовый вывод сценария (результаты LINQ, план запроса, SQL);
+- каждый сценарий выполняется на свежей копии графа, поэтому мутирующий
+  темпоральный сценарий не портит остальные.
 
-### Следующие шаги
-- [ ] Прогон PostgreSQL-адаптера на реальной базе (Docker + Npgsql)
-- [ ] In-memory индексы смежности для больших графов
-- [ ] Обратная трассировка зависимостей (`BackwardLineage`)
-- [ ] Сериализация метаграфа (JSON)
-- [ ] Нечёткий логический вывод (продолжение FuzzyLib: импликации, правила)
-- [ ] Юнит-тесты (xUnit) на модель, обходы и транслятор
+Запуск: `run-demo-win.bat` (или `dotnet run --project src/MetaGraph.Demo.Win`).
+
+## Примеры запросов и их вывод
+
+Все примеры — реальный вывод демо (`MetaGraph.Demo`) на АММ «Учебный план»:
+метавершины «Семестр 1/2/5», внутри — предметы с атрибутами
+(`hours`, `credits`, `control`, нечёткий `variety_subject`),
+между семестрами — рёбра пререквизитов.
+
+### Query syntax по всему графу — `AllPlainVertices()`
+
+```csharp
+var heavy = from v in plan.AllPlainVertices()
+            let c = v.GetAttribute<int>("credits")
+            where c > 2
+            orderby c descending
+            select $"{v.Name} ({v.Parent?.Name}): {c} з.е., {v.GetAttribute<int>("hours")} ч.";
+```
+```
+Математический анализ (Семестр 1): 6 з.е., 192 ч.
+Программирование (Семестр 1): 4 з.е., 144 ч.
+Линейная алгебра (Семестр 2): 4 з.е., 144 ч.
+ООП (Семестр 2): 3 з.е., 108 ч.
+Метаграфы и интеллектуальные системы (Семестр 5): 3 з.е., 108 ч.
+```
+
+### Группировка по метавершинам — `AllMetaVertices()` + `GroupBy`-семантика
+
+```csharp
+from mv in plan.AllMetaVertices()
+let subjects = mv.Inner.Vertices
+select new { Semester = mv.Name,
+             Hours = subjects.Sum(v => v.GetAttribute<int>("hours")),
+             Credits = subjects.Sum(v => v.GetAttribute<int>("credits")) };
+```
+```
+Семестр 1: предметов=3, часов=408, з.е.=12
+Семестр 2: предметов=2, часов=252, з.е.=7
+Семестр 5: предметов=1, часов=108, з.е.=3
+```
+
+### Графовые запросы — `InNeighbors`, `ReachableFrom`, `ShortestPath`
+
+```csharp
+metagraphs.InNeighbors(plan);                    // прямые пререквизиты
+matan.ReachableFrom(plan);                       // транзитивное замыкание (BFS)
+matan.ShortestPath(metagraphs, plan);            // кратчайший путь
+history.ShortestPath(metagraphs, plan);          // пусто, если пути нет
+```
+```
+Прямые пререквизиты метаграфов: Линейная алгебра, ООП
+Всё, что тянет за собой матан (транзитивно): Линейная алгебра -> Метаграфы и интеллектуальные системы
+Кратчайший путь от матана до метаграфов: Математический анализ -> Линейная алгебра -> Метаграфы и интеллектуальные системы
+Кратчайший путь от истории до метаграфов: пути нет
+```
+
+### Нечёткие запросы — `WhereFuzzy`, `SelectGrade`
+
+```csharp
+plan.AllPlainVertices().WhereFuzzy("variety_subject", "programming", alpha: 0.5);
+plan.AllPlainVertices().SelectGrade("variety_subject", "data_science");
+```
+```
+Относятся к programming (alpha >= 0.5): Программирование, ООП
+Степени принадлежности data_science:
+  Математический анализ: 0,0
+  Программирование: 0,3
+  История: 0,0
+  Линейная алгебра: 0,0
+  ООП: 0,0
+  Метаграфы и интеллектуальные системы: 0,9
+```
+
+### Иерархия — `Descendants`, `Ancestors`, `Depth`
+
+```csharp
+sem1.Descendants();     // всё содержимое метавершины, все уровни
+oop.Ancestors();        // цепочка метавершин-родителей до корня
+metagraphs.Depth();     // глубина вложенности элемента
+```
+```
+Потомки семестра 1: Математический анализ, Программирование, История
+Предки предмета ООП: Семестр 2
+Глубина вложенности предмета метаграфы: 1, макс. глубина графа: 1
+```
+
+### Алгоритмы — `ConnectedTo`, `Sources`/`Sinks`, `HasCycle`, `TopologicalSort`, `Subgraph`
+
+```csharp
+matan.ConnectedTo(plan, maxDepth: 2);   // связность без учёта направления
+plan.Sources(); plan.Sinks();           // истоки и стоки
+plan.HasCycle();                        // есть ли направленный цикл
+plan.TopologicalSort();                 // null, если есть цикл
+plan.Subgraph(e => e is Vertex v && v.GetAttribute<int>("credits") >= 3);
+```
+```
+ConnectedTo(матан, глубина 2): Линейная алгебра, Метаграфы и интеллектуальные системы
+Истоки (без входящих): Семестр 1, Математический анализ, Программирование, История, Семестр 2
+Стоки (без исходящих): Семестр 1, История, Семестр 5, Метаграфы и интеллектуальные системы
+Есть цикл: False
+Топологическая сортировка предметов: Математический анализ → Программирование → История → Линейная алгебра → ООП → Метаграфы и интеллектуальные системы
+Подграф «з.е. >= 3»: вершин 5, рёбер 4
+```
+
+### Темпоральность — `AsOf`
+
+```csharp
+history.SetTemporalAttribute("credits", 2, t0);   // было 2 з.е.
+history.VersionAttribute("credits", 3, t1);       // стало 3 з.е.
+oop.Disable(t1);                                  // ООП отключён с t1
+
+var snap0 = plan.AsOf(t0);   // снимок на начало года
+var snap2 = plan.AsOf(t2);   // снимок «сейчас»
+```
+```
+История з.е. на 2026-09-01: 2, на 2027-02-01: 3
+Предметов на 2026-09-01: 6, на 2027-02-01: 5 (ООП отключён)
+Рёбер на 2027-02-01 (с учётом отключённых вершин): 3 из 5
+```
+
+### IQueryable — `MetaGraphContext`, `ExplainPlan`
+
+```csharp
+var context = new MetaGraphContext(plan);
+var query = context.PlainVertices
+    .Where(v => v.GetAttribute<int>("credits") > 2)
+    .OrderByDescending(v => v.GetAttribute<int>("credits"))
+    .Take(3);
+Console.WriteLine(query.ExplainPlan());   // план без выполнения
+var top3 = query.ToList();                // выполнение — при материализации
+```
+```
+План: Limit(3) → OrderBy(v.GetAttribute("credits") desc) → Filter((v.GetAttribute("credits") > 2)) → Scan(PlainVertices)
+Топ-3 по з.е.: Математический анализ (6), Линейная алгебра (4), Программирование (4)
+```
+
+### Трансляция в PostgreSQL — `SqlTranslator`
+
+Тот же запрос через `QueryPlan` переводится в параметризованный SQL:
+
+```sql
+SELECT n.*
+FROM mg_nodes n
+WHERE (n.kind = 'vertex')
+  AND (CAST(n.attributes->>@p0 AS integer) > @p1)
+ORDER BY CAST(n.attributes->>@p2 AS integer) DESC
+LIMIT 3
+-- параметры: @p0 = 'credits', @p1 = 2, @p2 = 'credits'
+```
+
+А `ReachableSql("matan")` (аналог `ReachableFrom`) — в рекурсивный обход
+на стороне БД:
+
+```sql
+WITH RECURSIVE reach AS (
+    SELECT n.id, n.name, 0 AS depth
+    FROM mg_nodes n
+    WHERE n.id = @start
+    UNION
+    SELECT n.id, n.name, r.depth + 1
+    FROM reach r
+    JOIN mg_edges ed ON ed.source_id = r.id
+    JOIN mg_nodes n  ON n.id = ed.target_id
+)
+SELECT DISTINCT n2.* FROM reach r
+JOIN mg_nodes n2 ON n2.id = r.id
+WHERE r.depth > 0
+ORDER BY n2.name
+```
+
+## Структура решения
+
+```
+MetagraphLinq/
+├── MetagraphLinq.slnx
+├── build-manual.ps1              # сборка без NuGet (обход для песочницы)
+├── build-win.ps1                 # сборка оконного демо без NuGet
+├── run-demo.bat                  # запуск консольного демо
+├── run-demo-win.bat              # запуск оконного демо
+└── src/
+    ├── FuzzyLib/                 # нечёткие множества (исходник Гапанюка)
+    │   ├── FuzzySet.cs           #   FSItem, FSSingleton, FS
+    │   └── ExampleIntFuzzy.cs
+    ├── MetaGraph/
+    │   ├── Model.cs              # MetaGraph, Vertex, MetaVertex, Edge, MetaEdge
+    │   ├── MetaGraphLinqExtensions.cs  # LINQ-операторы
+    │   ├── GraphAlgorithms.cs    # ConnectedTo, топосорт, циклы, подграфы
+    │   ├── FuzzyTerm.cs          # Term + нечёткие LINQ-операторы
+    │   ├── Temporal.cs           # TemporalValue, снимок AsOf
+    │   └── Queryable/
+    │       ├── QueryPlan.cs      # план запроса (Expression Analyzer)
+    │       ├── MetaQueryProvider.cs    # IQueryProvider + InMemoryExecutor
+    │       ├── MetaGraphContext.cs     # точка входа IQueryable
+    │       └── Postgres/
+    │           ├── MetagraphSchema.cs  # схема БД + DDL
+    │           ├── SqlTranslator.cs    # QueryPlan → SQL (+ WITH RECURSIVE)
+    │           └── PostgresExecutor.cs # исполнитель поверх ADO.NET
+    ├── MetaGraph.Demo/
+    │   └── Program.cs            # консольное демо, 9 разделов
+    └── MetaGraph.Demo.Win/
+        └── Program.cs            # оконное демо (WinForms): граф + 10 сценариев
+```
+
+## Сборка и запуск
+
+Обычный путь:
+
+```
+dotnet build
+dotnet run --project src/MetaGraph.Demo
+```
+
+В песочнице агента NuGet restore падает (не резолвятся системные папки),
+поэтому есть ручная сборка без NuGet:
+
+```
+powershell -ExecutionPolicy Bypass -File build-manual.ps1
+& "C:\Program Files\dotnet\dotnet.exe" exec build\MetaGraph.Demo.dll
+```
+
+Оконное демо (WinForms):
+
+```
+powershell -ExecutionPolicy Bypass -File build-win.ps1
+& "C:\Program Files\dotnet\dotnet.exe" exec build\MetaGraph.Demo.Win.dll
+```
+
+## Дорожная карта
+
+- Прогон PostgreSQL-адаптера на реальной базе (docker + Npgsql)
+- Сериализация/десериализация метаграфа (JSON)
+- Нечёткий логический вывод (продолжение FuzzyLib: импликации, правила)
+- Трансляция GraphOpNode в SQL (сейчас — отдельные методы исполнителя)
+
+## Исходные материалы
+
+Предоставлены Юрием Гапанюком:
+`FuzzyLib.zip`, `ДИПЛОМ__метаграфы_нечеткий_вывод.pdf`,
+`СТАТЬЯ__метаграфы_нечеткий_вывод.pdf`.
